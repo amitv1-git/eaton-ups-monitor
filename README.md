@@ -3,6 +3,18 @@
 A small Windows monitor for an Eaton UPS connected over USB. It was built and tested on a Powerware 9130.
 It reads the UPS directly through the Windows HID driver (`hid.dll`), with no Eaton software or NUT needed.
 
+Prebuilt binaries are on the [Releases](../../releases) page.
+
+## Screenshots
+
+**Dashboard with input-voltage history.** Live status tiles are on top. Below them is the last hour of input voltage, showing the per-minute min–max band and the average line.
+
+![Dashboard with input voltage chart](docs/screenshots/dashboard-voltage.png)
+
+**Controls tab.** It has the battery self-test, the two switchable outlet groups, and whole-UPS shutdown with automatic restart.
+
+![Controls tab](docs/screenshots/controls.png)
+
 ## Build
 
 ```powershell

@@ -17,5 +17,5 @@ function Invoke-Csc([string]$target, [string]$out, [string[]]$sources, [string[]
 
 Invoke-Csc 'exe' (Join-Path $bin 'UpsProbe.exe') ($common + (Join-Path $root 'src\ProbeProgram.cs')) @()
 
-$app = @('src\MonitorApp.cs', 'src\ControlsPanel.cs', 'src\VoltageLog.cs', 'src\Sqlite.cs') | ForEach-Object { Join-Path $root $_ }
-Invoke-Csc 'winexe' (Join-Path $bin 'UpsMonitor.exe') ($common + $app) @('/r:System.Windows.Forms.dll', '/r:System.Drawing.dll')
+$app = @('src\MonitorApp.cs', 'src\ControlsPanel.cs', 'src\VoltageLog.cs', 'src\Sqlite.cs', 'src\Telegram.cs') | ForEach-Object { Join-Path $root $_ }
+Invoke-Csc 'winexe' (Join-Path $bin 'UpsMonitor.exe') ($common + $app) @('/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Security.dll', '/r:System.Web.Extensions.dll')

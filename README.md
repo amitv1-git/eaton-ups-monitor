@@ -42,6 +42,13 @@ This uses the C# compiler that ships with Windows (.NET Framework 4.x), so there
     - Whole-UPS output shutdown with optional automatic restart, or cancel.
     - Anything that cuts power asks for confirmation first.
   - The header button and the tray menu mute, unmute, enable or disable the beeper.
+  - **Telegram alerts** (the **Telegram...** header button, or the tray menu) send power failure, power restored (with the outage length), battery low and other alarms to a Telegram chat. Each kind can be turned on or off.
+    1. In Telegram, message **@BotFather**, send `/newbot`, and copy the token it gives you.
+    2. Paste the token into the dialog. Open your new bot and send it any message, such as `/start`.
+    3. Click **Find chat ID**, then **Send test message**. Tick **Send UPS alerts to Telegram** and click **Save**.
+
+    The token is stored in the history database, encrypted for your Windows user with DPAPI.
+    If the internet is down during an outage (for example, the router isn't on the UPS), alerts are retried every 30 s for up to 12 hours and are marked with the time the event happened.
 - `bin\UpsProbe.exe`: dumps every HID field with raw details. `UpsProbe.exe --watch` shows live values instead.
 
 ## Notes
@@ -61,6 +68,7 @@ This uses the C# compiler that ships with Windows (.NET Framework 4.x), so there
 | `src/MonitorApp.cs` | WinForms dashboard and tray app |
 | `src/ControlsPanel.cs` | Controls tab: battery test, outlet groups and UPS shutdown |
 | `src/VoltageLog.cs` | Voltage history store, minute sampler, chart and Input voltage tab |
+| `src/Telegram.cs` | Telegram Bot API client, alert queue with retry, and settings dialog |
 | `src/Sqlite.cs` | Minimal P/Invoke wrapper for winsqlite3.dll |
 | `src/ProbeProgram.cs` | Console probe tool |
 

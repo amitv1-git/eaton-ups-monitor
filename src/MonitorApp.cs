@@ -240,6 +240,8 @@ namespace UpsMonitor
         private ControlsPanel _controls;
         private readonly TelegramNotifier _telegram;
         private readonly Button _telegramButton = new Button();
+        private readonly Button _homeKitButton = new Button();
+        private readonly HomeKit.HomeKitUps _homeKit;
         private DateTime _outageStart = DateTime.MinValue;
 
         [DllImport("user32.dll")]
@@ -253,11 +255,17 @@ namespace UpsMonitor
             int imported = _history.ImportCsvOnce(Path.Combine(baseDir, "logs"));
             _voltLog = new VoltageLogger(_history);
             _telegram = new TelegramNotifier(TelegramSettings.Load(_history), LogFromWorker);
+            // HomeKit writes arrive on network threads; hand them to the UI thread's write queue.
+            _homeKit = new HomeKit.HomeKitUps(_history, LogFromWorker, delegate(string path, long value, string description)
+            {
+                try { BeginInvoke(new WriteRequest(RequestWrite), path, value, description); }
+                catch (InvalidOperationException) { }
+            });
             Text = "UPS Monitor";
             Font = new Font("Segoe UI", 9f);
             BackColor = Color.FromArgb(244, 245, 247);
-            ClientSize = new Size(820, 760);
-            MinimumSize = new Size(800, 620);
+            ClientSize = new Size(960, 760);
+            MinimumSize = new Size(900, 620);
             StartPosition = FormStartPosition.CenterScreen;
 
             BuildLayout();
@@ -314,11 +322,24 @@ namespace UpsMonitor
             _telegramButton.Click += delegate { ShowTelegramSettings(); };
             var gap = new Panel { Dock = DockStyle.Right, Width = 8 };
 
+            _homeKitButton.Text = "HomeKit...";
+            _homeKitButton.Dock = DockStyle.Right;
+            _homeKitButton.Width = 100;
+            _homeKitButton.FlatStyle = FlatStyle.Flat;
+            _homeKitButton.FlatAppearance.BorderColor = Color.White;
+            _homeKitButton.ForeColor = Color.White;
+            _homeKitButton.Font = new Font("Segoe UI Semibold", 9.5f);
+            _homeKitButton.Cursor = Cursors.Hand;
+            _homeKitButton.Click += delegate { ShowHomeKitSettings(); };
+            var gap2 = new Panel { Dock = DockStyle.Right, Width = 8 };
+
             _header.Controls.Add(_identity);
             _header.Controls.Add(_status);
             _header.Controls.Add(_muteButton);
             _header.Controls.Add(gap);
             _header.Controls.Add(_telegramButton);
+            _header.Controls.Add(gap2);
+            _header.Controls.Add(_homeKitButton);
 
             var grid = new TableLayoutPanel();
             grid.Dock = DockStyle.Top;
@@ -393,6 +414,7 @@ namespace UpsMonitor
             _beeperMenu.DropDownItems.Add(_beepOff);
             menu.Items.Add(_beeperMenu);
             menu.Items.Add("Telegram alerts...", null, delegate { ShowWindow(); ShowTelegramSettings(); });
+            menu.Items.Add("Apple Home (HomeKit)...", null, delegate { ShowWindow(); ShowHomeKitSettings(); });
             menu.Items.Add("Open event log", null, delegate
             {
                 if (File.Exists(_logPath)) System.Diagnostics.Process.Start(_logPath);
@@ -430,6 +452,7 @@ namespace UpsMonitor
             if (_poller == null)
             {
                 AddEvent("Monitor started");
+                if (_homeKit.Enabled) _homeKit.Start();
                 _poller = new Thread(PollLoop);
                 _poller.IsBackground = true;
                 _poller.Start();
@@ -447,6 +470,7 @@ namespace UpsMonitor
             }
             _stop = true;
             _telegram.Dispose();
+            _homeKit.Dispose();
             _voltLog.Flush();
             _history.Dispose();
             _tray.Visible = false;
@@ -599,6 +623,7 @@ namespace UpsMonitor
             _voltLog.Add(s);
             _voltPanel.UpdateFrom(s);
             _controls.UpdateFrom(s);
+            _homeKit.Update(s);
             UpdateAllValues(s);
             UpdateTray(s);
         }
@@ -772,6 +797,11 @@ namespace UpsMonitor
                 _telegram.Settings = dlg.Result;
                 AddEvent(dlg.Result.Enabled ? "Telegram alerts enabled" : "Telegram alerts disabled");
             }
+        }
+
+        private void ShowHomeKitSettings()
+        {
+            using (var dlg = new HomeKit.HomeKitForm(_homeKit)) dlg.ShowDialog(this);
         }
 
         private static string FormatDuration(TimeSpan t)

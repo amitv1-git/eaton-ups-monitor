@@ -1,0 +1,11 @@
+# Build output, plus runtime logs and the history database the app writes beside the exe
+bin/
+
+# Local logs (contain device IDs / serial numbers)
+*.log
+
+# Editor / OS noise
+.vs/
+.vscode/
+*.user
+Thumbs.db

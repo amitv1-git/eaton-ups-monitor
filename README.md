@@ -15,6 +15,10 @@ Prebuilt binaries are on the [Releases](../../releases) page.
 
 ![Controls tab](docs/screenshots/controls.png)
 
+**Telegram alerts.** Opened with the **Telegram...** header button. It has the bot token, chat ID detection, a test message, and which events to send.
+
+![Telegram alerts dialog](docs/screenshots/telegram.png)
+
 ## Build
 
 ```powershell

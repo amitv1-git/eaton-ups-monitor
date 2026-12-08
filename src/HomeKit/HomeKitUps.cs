@@ -11,9 +11,24 @@ using System.Windows.Forms;
 
 namespace UpsMonitor.HomeKit
 {
-    internal sealed class HomeKitUps : IDisposable
+    /// <summary>What the HomeKit dialog needs: implemented in-process and over the service pipe.</summary>
+    internal interface IHomeKitControl
     {
-        public const string AppVersion = "1.2.0";
+        bool Enabled { get; set; }
+        bool AllowOutlets { get; set; }
+        bool Running { get; }
+        string SetupCode { get; }
+        string SetupUri { get; }
+        int Port { get; }
+        int PairingCount { get; }
+        int ConnectedCount { get; }
+        string Error { get; }
+        void ResetPairing();
+    }
+
+    internal sealed class HomeKitUps : IDisposable, IHomeKitControl
+    {
+        public const string AppVersion = AppInfo.Version;
 
         private readonly HistoryStore _db;
         private readonly HapStore _store;
@@ -216,7 +231,7 @@ namespace UpsMonitor.HomeKit
     /// <summary>Settings dialog: turn HomeKit on/off, show the setup code and pairing status, reset.</summary>
     internal sealed class HomeKitForm : Form
     {
-        private readonly HomeKitUps _hk;
+        private readonly IHomeKitControl _hk;
         private readonly CheckBox _enabled = new CheckBox();
         private readonly CheckBox _outlets = new CheckBox();
         private readonly Label _code = new Label();
@@ -227,7 +242,7 @@ namespace UpsMonitor.HomeKit
         private string _qrFor;
         private readonly Timer _timer = new Timer();
 
-        public HomeKitForm(HomeKitUps hk)
+        public HomeKitForm(IHomeKitControl hk)
         {
             _hk = hk;
             Text = "Apple Home (HomeKit)";
@@ -306,14 +321,14 @@ namespace UpsMonitor.HomeKit
             {
                 _qrFor = want;
                 Image old = _qr.Image;
-                if (!paired)
+                if (!paired && want.Length > 0)
                 {
                     QrCode qr = QrCode.Encode(want, QrEcc.M);
                     _qr.Image = qr.ToBitmap(Math.Max(2, _qr.Width / (qr.Size + 8)));   // whole pixels per module: crisp edges
                 }
                 else _qr.Image = null;
                 if (old != null) old.Dispose();
-                _qr.Visible = !paired;
+                _qr.Visible = !paired && want.Length > 0;
             }
             _qrNote.Text = paired ? "Already added to Apple Home.\nUse Reset pairing to add it again."
                                   : "Scan with the Home app";

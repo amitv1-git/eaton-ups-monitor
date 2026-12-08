@@ -468,18 +468,10 @@ namespace UpsMonitor.HomeKit
             _db.SetSetting("hk_pairings", sb.ToString());
         }
 
-        private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("UpsMonitor.HomeKit");
+        private const string Entropy = "UpsMonitor.HomeKit";
 
-        private static string Protect(byte[] plain)
-        {
-            return Convert.ToBase64String(ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser));
-        }
+        private static string Protect(byte[] plain) { return Secrets.Protect(plain, Entropy); }
 
-        private static byte[] Unprotect(string stored)
-        {
-            if (string.IsNullOrEmpty(stored)) return null;
-            try { return ProtectedData.Unprotect(Convert.FromBase64String(stored), Entropy, DataProtectionScope.CurrentUser); }
-            catch (Exception) { return null; }
-        }
+        private static byte[] Unprotect(string stored) { return Secrets.Unprotect(stored, Entropy); }
     }
 }

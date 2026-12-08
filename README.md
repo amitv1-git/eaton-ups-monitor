@@ -53,6 +53,25 @@ This uses the C# compiler that ships with Windows (.NET Framework 4.x), so there
 
     The token is stored in the history database, encrypted for your Windows user with DPAPI.
     If the internet is down during an outage (for example, the router isn't on the UPS), alerts are retried every 30 s for up to 12 hours and are marked with the time the event happened.
+  - **Apple Home (HomeKit)**: the app itself is a HomeKit accessory, so no Homebridge, Bonjour or other installs are needed. Open it with the **HomeKit...** header button, or the tray menu.
+    - In Apple Home you get:
+      - **Mains power**: a contact sensor that is *open* while the UPS runs on battery. Turn on its notifications in Home, or use it in automations.
+      - **UPS battery**: level, charging and low battery.
+      - **UPS outlet group 1 / 2**: on/off from Home or Siri. You can turn this off in the dialog.
+      - **Input / Output voltage**: shown as light sensors, where lux = volts. HomeKit has no voltage type.
+      - **UPS load**: shown as a humidity sensor, where % = load %.
+    - To add it: tick **Show this UPS in Apple Home**. Then, in the Home app, tap **+ → Add Accessory** and scan the **QR code** shown in the dialog. Tap **Add Anyway** at the uncertified warning.
+      You can also tap **More options… → Eaton UPS** and type the 8-digit setup code instead.
+    - The iPhone must be on the same network as the PC. Windows Firewall must allow inbound TCP **51826** (and mDNS UDP 5353) from the local subnet.
+      For example, from an elevated PowerShell:
+      ```powershell
+      New-NetFirewallRule -DisplayName 'UPS Monitor - HomeKit (TCP 51826)' -Direction Inbound -Action Allow -Program "<path>\UpsMonitor.exe" -Protocol TCP -LocalPort 51826 -RemoteAddress LocalSubnet
+      New-NetFirewallRule -DisplayName 'UPS Monitor - HomeKit discovery (mDNS UDP 5353)' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -RemoteAddress LocalSubnet
+      ```
+    - Pairing keys are stored in the history database. The accessory's secret key and the setup code are encrypted for your Windows user with DPAPI.
+      **Reset pairing...** forgets every Home pairing and makes a new setup code.
+    - Bonjour advertising uses Windows' built-in DNS-SD API (Windows 10 1809 or later).
+      The HomeKit protocol, including SRP, Ed25519, X25519 and ChaCha20-Poly1305, is implemented in `src/HomeKit/` and checked against the RFC test vectors.
 - `bin\UpsProbe.exe`: dumps every HID field with raw details. `UpsProbe.exe --watch` shows live values instead.
 
 ## Notes
@@ -73,6 +92,12 @@ This uses the C# compiler that ships with Windows (.NET Framework 4.x), so there
 | `src/ControlsPanel.cs` | Controls tab: battery test, outlet groups and UPS shutdown |
 | `src/VoltageLog.cs` | Voltage history store, minute sampler, chart and Input voltage tab |
 | `src/Telegram.cs` | Telegram Bot API client, alert queue with retry, and settings dialog |
+| `src/HomeKit/HapCrypto.cs` | Ed25519, X25519, ChaCha20-Poly1305, HKDF-SHA512 and SRP-6a for .NET Framework |
+| `src/HomeKit/HapModel.cs` | TLV8, the HomeKit accessory database (JSON) and pairing storage |
+| `src/HomeKit/HapServer.cs` | HomeKit Accessory Protocol server: pairing, encrypted sessions, characteristics and events |
+| `src/HomeKit/DnsSd.cs` | Bonjour advertisement through Windows' DNS-SD API |
+| `src/HomeKit/HomeKitUps.cs` | Maps UPS values to HomeKit services, plus the HomeKit dialog |
+| `src/HomeKit/QrCode.cs` | Small QR code encoder for the HomeKit setup code (`X-HM://` payload) |
 | `src/Sqlite.cs` | Minimal P/Invoke wrapper for winsqlite3.dll |
 | `src/ProbeProgram.cs` | Console probe tool |
 

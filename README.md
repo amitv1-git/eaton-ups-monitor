@@ -19,6 +19,10 @@ Prebuilt binaries are on the [Releases](../../releases) page.
 
 ![Telegram alerts dialog](docs/screenshots/telegram.png)
 
+**Apple Home (HomeKit).** Opened with the **HomeKit...** header button. Scan the QR code with the Home app, or type the setup code. The code and QR shown here come from a throwaway demo accessory.
+
+![HomeKit dialog](docs/screenshots/homekit.png)
+
 ## Build
 
 ```powershell

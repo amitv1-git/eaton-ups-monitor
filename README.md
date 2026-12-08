@@ -51,3 +51,7 @@ This uses the C# compiler that ships with Windows (.NET Framework 4.x), so there
 | `src/VoltageLog.cs` | Voltage history store, minute sampler, chart and Input voltage tab |
 | `src/Sqlite.cs` | Minimal P/Invoke wrapper for winsqlite3.dll |
 | `src/ProbeProgram.cs` | Console probe tool |
+
+## License
+
+MIT. See [LICENSE](LICENSE).

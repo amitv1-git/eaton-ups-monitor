@@ -238,6 +238,9 @@ namespace UpsMonitor
         private readonly VoltageLogger _voltLog;
         private VoltagePanel _voltPanel;
         private ControlsPanel _controls;
+        private readonly TelegramNotifier _telegram;
+        private readonly Button _telegramButton = new Button();
+        private DateTime _outageStart = DateTime.MinValue;
 
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr handle);
@@ -249,6 +252,7 @@ namespace UpsMonitor
             _history = new HistoryStore(Path.Combine(baseDir, "data", "ups-history.db"));
             int imported = _history.ImportCsvOnce(Path.Combine(baseDir, "logs"));
             _voltLog = new VoltageLogger(_history);
+            _telegram = new TelegramNotifier(TelegramSettings.Load(_history), LogFromWorker);
             Text = "UPS Monitor";
             Font = new Font("Segoe UI", 9f);
             BackColor = Color.FromArgb(244, 245, 247);
@@ -299,9 +303,22 @@ namespace UpsMonitor
                 SetBeeper(current == 2 ? 3 : 2);
             };
 
+            _telegramButton.Text = "Telegram...";
+            _telegramButton.Dock = DockStyle.Right;
+            _telegramButton.Width = 110;
+            _telegramButton.FlatStyle = FlatStyle.Flat;
+            _telegramButton.FlatAppearance.BorderColor = Color.White;
+            _telegramButton.ForeColor = Color.White;
+            _telegramButton.Font = new Font("Segoe UI Semibold", 9.5f);
+            _telegramButton.Cursor = Cursors.Hand;
+            _telegramButton.Click += delegate { ShowTelegramSettings(); };
+            var gap = new Panel { Dock = DockStyle.Right, Width = 8 };
+
             _header.Controls.Add(_identity);
             _header.Controls.Add(_status);
             _header.Controls.Add(_muteButton);
+            _header.Controls.Add(gap);
+            _header.Controls.Add(_telegramButton);
 
             var grid = new TableLayoutPanel();
             grid.Dock = DockStyle.Top;
@@ -375,6 +392,7 @@ namespace UpsMonitor
             _beeperMenu.DropDownItems.Add(_beepOn);
             _beeperMenu.DropDownItems.Add(_beepOff);
             menu.Items.Add(_beeperMenu);
+            menu.Items.Add("Telegram alerts...", null, delegate { ShowWindow(); ShowTelegramSettings(); });
             menu.Items.Add("Open event log", null, delegate
             {
                 if (File.Exists(_logPath)) System.Diagnostics.Process.Start(_logPath);
@@ -428,6 +446,7 @@ namespace UpsMonitor
                 return;
             }
             _stop = true;
+            _telegram.Dispose();
             _voltLog.Flush();
             _history.Dispose();
             _tray.Visible = false;
@@ -666,7 +685,12 @@ namespace UpsMonitor
                 if (cur.Connected)
                 {
                     AddEvent(string.Format("Connected to {0} {1} (S/N {2})", cur.Manufacturer, cur.Model, cur.Serial));
-                    if (!cur.AcPresent) Notify("On battery", "The UPS is running on battery.", ToolTipIcon.Warning);
+                    if (!cur.AcPresent)
+                    {
+                        _outageStart = DateTime.Now;
+                        Notify(AlertKind.PowerFailure, "On battery", string.Format("The UPS is running on battery: {0}, about {1} left.",
+                            Fmt(cur.Charge, "0", "%"), FormatRuntime(cur.RuntimeSec)), ToolTipIcon.Warning);
+                    }
                 }
                 else AddEvent("No UPS found - waiting");
                 return;
@@ -675,29 +699,38 @@ namespace UpsMonitor
             if (prev.Connected != cur.Connected)
             {
                 if (cur.Connected) { AddEvent("UPS connected"); return; }
-                Notify("UPS disconnected", "Lost USB communication with the UPS.", ToolTipIcon.Warning);
+                Notify(AlertKind.Other, "UPS disconnected", "Lost USB communication with the UPS.", ToolTipIcon.Warning);
                 return;
             }
             if (!cur.Connected) return;
 
             if (prev.AcPresent && !cur.AcPresent)
-                Notify("Power failure", string.Format("Running on battery: {0}, about {1} left.",
-                    Fmt(cur.Charge, "0", "%"), FormatRuntime(cur.RuntimeSec)), ToolTipIcon.Warning);
+            {
+                _outageStart = DateTime.Now;
+                Notify(AlertKind.PowerFailure, "Power failure", string.Format("Running on battery: {0}, about {1} left. Input {2}.",
+                    Fmt(cur.Charge, "0", "%"), FormatRuntime(cur.RuntimeSec), Fmt(cur.InV, "0", " V")), ToolTipIcon.Warning);
+            }
             if (!prev.AcPresent && cur.AcPresent)
-                Notify("Power restored", "Mains power is back.", ToolTipIcon.Info);
+            {
+                string lasted = _outageStart == DateTime.MinValue ? "" : " after " + FormatDuration(DateTime.Now - _outageStart);
+                _outageStart = DateTime.MinValue;
+                Notify(AlertKind.PowerRestored, "Power restored", string.Format("Mains power is back{0}. Battery {1}.",
+                    lasted, Fmt(cur.Charge, "0", "%")), ToolTipIcon.Info);
+            }
 
             bool prevLow = prev.LowBattery || prev.ShutdownImminent, curLow = cur.LowBattery || cur.ShutdownImminent;
             if (!prevLow && curLow)
-                Notify("Battery LOW", "Save your work - the UPS battery is almost empty.", ToolTipIcon.Error);
+                Notify(AlertKind.LowBattery, "Battery LOW", string.Format("The UPS battery is almost empty: {0}, about {1} left.",
+                    Fmt(cur.Charge, "0", "%"), FormatRuntime(cur.RuntimeSec)), ToolTipIcon.Error);
 
-            if (!prev.Overload && cur.Overload) Notify("Overload", "UPS output is overloaded.", ToolTipIcon.Error);
+            if (!prev.Overload && cur.Overload) Notify(AlertKind.Other, "Overload", "UPS output is overloaded.", ToolTipIcon.Error);
             if (prev.Overload && !cur.Overload) AddEvent("Overload cleared");
             if (!prev.NeedReplacement && cur.NeedReplacement)
-                Notify("Replace battery", "The UPS reports its battery needs replacement.", ToolTipIcon.Warning);
+                Notify(AlertKind.Other, "Replace battery", "The UPS reports its battery needs replacement.", ToolTipIcon.Warning);
             if (!prev.InternalFailure && cur.InternalFailure)
-                Notify("UPS fault", "The UPS reports an internal failure.", ToolTipIcon.Error);
+                Notify(AlertKind.Other, "UPS fault", "The UPS reports an internal failure.", ToolTipIcon.Error);
             if (!prev.OverTemperature && cur.OverTemperature)
-                Notify("Over temperature", "The UPS reports over-temperature.", ToolTipIcon.Warning);
+                Notify(AlertKind.Other, "Over temperature", "The UPS reports over-temperature.", ToolTipIcon.Warning);
             if (prev.Beeper != cur.Beeper && prev.Beeper > 0 && cur.Beeper > 0)
                 AddEvent("UPS beeper is now " + BeeperName(cur.Beeper));
             int prevTest = (int)UpsSnapshot.NumOr(prev.All, "UPS.BatterySystem.Battery.Test", -1);
@@ -705,7 +738,7 @@ namespace UpsMonitor
             if (prevTest != curTest && curTest > 0 && prevTest > 0)
             {
                 if (curTest == 2 || curTest == 3)
-                    Notify("Battery test: " + ControlsPanel.TestResultName(curTest), "The UPS battery self-test did not pass.", ToolTipIcon.Warning);
+                    Notify(AlertKind.Other, "Battery test: " + ControlsPanel.TestResultName(curTest), "The UPS battery self-test did not pass.", ToolTipIcon.Warning);
                 else
                     AddEvent("Battery test: " + ControlsPanel.TestResultName(curTest));
             }
@@ -713,10 +746,39 @@ namespace UpsMonitor
                 AddEvent("Input voltage out of range: " + Fmt(cur.InV, "0", " V"));
         }
 
-        private void Notify(string title, string text, ToolTipIcon icon)
+        private void Notify(AlertKind kind, string title, string text, ToolTipIcon icon)
         {
             AddEvent(title + " - " + text);
             _tray.ShowBalloonTip(8000, title, text, icon);
+            string emoji = kind == AlertKind.PowerFailure ? "⚡" : kind == AlertKind.PowerRestored ? "✅"
+                         : icon == ToolTipIcon.Error ? "🔴" : "⚠️";
+            _telegram.Alert(kind, string.Format("{0} {1} - {2}\n{3}\n{4:yyyy-MM-dd HH:mm:ss}",
+                emoji, title, Environment.MachineName, text, DateTime.Now));
+        }
+
+        /// <summary>Event-log lines from background threads (the Telegram sender).</summary>
+        private void LogFromWorker(string text)
+        {
+            try { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action<string>(AddEvent), text); }
+            catch (InvalidOperationException) { }
+        }
+
+        private void ShowTelegramSettings()
+        {
+            using (var dlg = new TelegramSettingsForm(_telegram.Settings))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK || dlg.Result == null) return;
+                dlg.Result.Save(_history);
+                _telegram.Settings = dlg.Result;
+                AddEvent(dlg.Result.Enabled ? "Telegram alerts enabled" : "Telegram alerts disabled");
+            }
+        }
+
+        private static string FormatDuration(TimeSpan t)
+        {
+            if (t.TotalHours >= 1) return string.Format("{0}h {1:00}m", (int)t.TotalHours, t.Minutes);
+            if (t.TotalMinutes >= 1) return string.Format("{0}m {1:00}s", t.Minutes, t.Seconds);
+            return string.Format("{0}s", Math.Max(1, (int)t.TotalSeconds));
         }
 
         private void AddEvent(string text)

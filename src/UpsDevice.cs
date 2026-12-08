@@ -80,9 +80,13 @@ namespace UpsMonitor
         public long Raw;
         public double Value;
         public string Text;           // for string-index usages
+#pragma warning disable 649   // only assigned in UpsMonitor.exe (readings received from the service)
+        public string Display;        // preformatted value
+#pragma warning restore 649
 
         public override string ToString()
         {
+            if (Display != null) return Display;
             if (!Ok) return "(unreadable)";
             if (Text != null) return Text;
             string unit = Field.UnitLabel;

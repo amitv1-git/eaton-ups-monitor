@@ -1,14 +1,13 @@
-// UpsMonitor.exe - Windows tray + dashboard for an Eaton (HID) UPS.
-// Polls the UPS every 2 s on a background thread, shows a dashboard, keeps a
-// tray icon with live battery level, pops notifications on power events and
-// writes them to ups-events.log next to the exe.
+// UpsMonitor.exe - Windows service + tray dashboard for an Eaton (HID) UPS.
+//   UpsMonitor.exe --service       the Windows service (installed by Setup.exe): monitoring, history,
+//                                  Telegram, HomeKit and the NUT server, with or without anyone signed in
+//   UpsMonitor.exe [--tray]        the dashboard / tray icon. If the service is installed it connects
+//                                  to it; otherwise it runs the monitoring itself (portable mode).
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Globalization;
 using System.IO;
-using System.Runtime.InteropServices;
+using System.ServiceProcess;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -18,17 +17,39 @@ namespace UpsMonitor
     internal static class MonitorProgram
     {
         [STAThread]
-        private static void Main(string[] args)
+        private static int Main(string[] args)
         {
+            if (Array.IndexOf(args, "--service") >= 0)
+            {
+                if (Array.IndexOf(args, "--console") >= 0) new UpsService().RunInteractive();
+                else ServiceBase.Run(new UpsService());
+                return 0;
+            }
+            int m = Array.IndexOf(args, "--migrate-secrets");
+            if (m >= 0 && m + 1 < args.Length)
+            {
+                // Used by Setup: re-encrypt the saved secrets so the service can read them.
+                using (var db = new HistoryStore(args[m + 1]))
+                    return Secrets.MigrateToMachine(db, delegate(string s) { Console.Error.WriteLine(s); }) >= 0 ? 0 : 1;
+            }
+
             bool createdNew;
             using (var mutex = new Mutex(true, "UpsMonitor.SingleInstance", out createdNew))
             {
-                if (!createdNew) return;
+                if (!createdNew) return 0;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                bool startHidden = Array.IndexOf(args, "--tray") >= 0;
-                Application.Run(new MainForm(startHidden));
+                IUpsBackend backend;
+                if (UpsService.Installed) backend = new PipeBackend();
+                else
+                {
+                    var engine = new UpsEngine(AppPaths.PortableDataDir, false);
+                    engine.Start();
+                    backend = new LocalBackend(engine);
+                }
+                Application.Run(new MainForm(backend, Array.IndexOf(args, "--tray") >= 0));
             }
+            return 0;
         }
     }
 
@@ -36,6 +57,7 @@ namespace UpsMonitor
     internal sealed class UpsSnapshot
     {
         public bool Connected;
+        public DateTime Time;
         public string Model, Serial, Manufacturer;
         public Dictionary<string, UpsReading> All;
 
@@ -75,12 +97,18 @@ namespace UpsMonitor
 
         public static UpsSnapshot From(UpsDevice dev, Dictionary<string, UpsReading> v)
         {
+            return FromValues(dev.Manufacturer, dev.Product, dev.SerialNumber, v);
+        }
+
+        public static UpsSnapshot FromValues(string manufacturer, string model, string serial, Dictionary<string, UpsReading> v)
+        {
             var s = new UpsSnapshot();
             s.Connected = true;
+            s.Time = DateTime.Now;
             s.All = v;
-            s.Manufacturer = dev.Manufacturer;
-            s.Model = dev.Product;
-            s.Serial = dev.SerialNumber;
+            s.Manufacturer = manufacturer;
+            s.Model = model;
+            s.Serial = serial;
 
             s.Charge = Num(v, "UPS.PowerSummary.RemainingCapacity");
             s.RuntimeSec = Num(v, "UPS.PowerSummary.RunTimeToEmpty");
@@ -201,8 +229,10 @@ namespace UpsMonitor
 
     internal sealed class MainForm : Form
     {
-        private const int PollMs = 2000;
+        private const int RefreshMs = 1000;
+        private const string BeeperPath = "UPS.PowerSummary.AudibleAlarmControl";
 
+        private readonly IUpsBackend _backend;
         private readonly Panel _header = new Panel();
         private readonly Label _status = new Label();
         private readonly Label _identity = new Label();
@@ -221,61 +251,58 @@ namespace UpsMonitor
         private readonly ToolStripMenuItem _beepOn = new ToolStripMenuItem("Enabled");
         private readonly ToolStripMenuItem _beepOff = new ToolStripMenuItem("Disabled (always silent)");
         private readonly Button _muteButton = new Button();
-        private const string BeeperPath = "UPS.PowerSummary.AudibleAlarmControl";
-
-        // Writes requested from the UI; executed on the polling thread, which owns the device.
-        private readonly Queue<KeyValuePair<string, long>> _writes = new Queue<KeyValuePair<string, long>>();
+        private readonly Button _telegramButton = new Button();
+        private readonly Button _homeKitButton = new Button();
+        private readonly Button _nutButton = new Button();
 
         private readonly bool _startHidden;
         private bool _exiting;
         private Thread _poller;
         private volatile bool _stop;
         private UpsSnapshot _last;
+        private DateTime _lastShown = DateTime.MinValue;
+        private long _seq;          // poll thread only
+        private bool _serviceDown;
+        private PollResult _lastPoll;
         private IntPtr _trayIconHandle = IntPtr.Zero;
         private string _trayIconKey;
-        private readonly string _logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ups-events.log");
-        private readonly HistoryStore _history;
-        private readonly VoltageLogger _voltLog;
+        private readonly VoltageLogger _voltLog;   // read-only: shows the minute in progress; the engine stores
         private VoltagePanel _voltPanel;
         private ControlsPanel _controls;
-        private readonly TelegramNotifier _telegram;
-        private readonly Button _telegramButton = new Button();
-        private readonly Button _homeKitButton = new Button();
-        private readonly HomeKit.HomeKitUps _homeKit;
-        private DateTime _outageStart = DateTime.MinValue;
 
-        [DllImport("user32.dll")]
-        private static extern bool DestroyIcon(IntPtr handle);
-
-        public MainForm(bool startHidden)
+        public MainForm(IUpsBackend backend, bool startHidden)
         {
+            _backend = backend;
             _startHidden = startHidden;
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            _history = new HistoryStore(Path.Combine(baseDir, "data", "ups-history.db"));
-            int imported = _history.ImportCsvOnce(Path.Combine(baseDir, "logs"));
-            _voltLog = new VoltageLogger(_history);
-            _telegram = new TelegramNotifier(TelegramSettings.Load(_history), LogFromWorker);
-            // HomeKit writes arrive on network threads; hand them to the UI thread's write queue.
-            _homeKit = new HomeKit.HomeKitUps(_history, LogFromWorker, delegate(string path, long value, string description)
-            {
-                try { BeginInvoke(new WriteRequest(RequestWrite), path, value, description); }
-                catch (InvalidOperationException) { }
-            });
-            Text = "UPS Monitor";
+            _voltLog = new VoltageLogger(backend.History) { ReadOnly = true };
+            Text = backend.IsService ? "UPS Monitor" : "UPS Monitor (portable)";
             Font = new Font("Segoe UI", 9f);
             BackColor = Color.FromArgb(244, 245, 247);
-            ClientSize = new Size(960, 760);
-            MinimumSize = new Size(900, 620);
+            ClientSize = new Size(1080, 760);
+            MinimumSize = new Size(1020, 620);
             StartPosition = FormStartPosition.CenterScreen;
+            Icon = AppIcon.Load();
 
             BuildLayout();
             BuildTray();
-            Icon = MakeIcon(Color.Gray, 0, out _trayIconHandle);
-            _tray.Icon = Icon;
-            if (imported > 0) AddEvent("Imported " + imported + " minute(s) of earlier CSV voltage logs into the database");
+            UpdateTrayIcon(Color.FromArgb(120, 120, 120), 0);
         }
 
         // ------------------------------------------------------------ layout
+
+        private Button HeaderButton(Button b, string text, int width, EventHandler click)
+        {
+            b.Text = text;
+            b.Dock = DockStyle.Right;
+            b.Width = width;
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderColor = Color.White;
+            b.ForeColor = Color.White;
+            b.Font = new Font("Segoe UI Semibold", 9.5f);
+            b.Cursor = Cursors.Hand;
+            b.Click += click;
+            return b;
+        }
 
         private void BuildLayout()
         {
@@ -295,51 +322,26 @@ namespace UpsMonitor
             _identity.ForeColor = Color.FromArgb(235, 255, 255, 255);
             _identity.Font = new Font("Segoe UI", 9.5f);
 
-            _muteButton.Text = "Mute beeper";
-            _muteButton.Dock = DockStyle.Right;
-            _muteButton.Width = 160;
-            _muteButton.Margin = new Padding(0, 8, 0, 8);
-            _muteButton.FlatStyle = FlatStyle.Flat;
-            _muteButton.FlatAppearance.BorderColor = Color.White;
-            _muteButton.ForeColor = Color.White;
-            _muteButton.Font = new Font("Segoe UI Semibold", 9.5f);
-            _muteButton.Cursor = Cursors.Hand;
             // Toggle: enabled -> muted, muted/disabled -> enabled.
-            _muteButton.Click += delegate
+            HeaderButton(_muteButton, "Mute beeper", 160, delegate
             {
                 int current = _last != null ? _last.Beeper : -1;
                 SetBeeper(current == 2 ? 3 : 2);
-            };
-
-            _telegramButton.Text = "Telegram...";
-            _telegramButton.Dock = DockStyle.Right;
-            _telegramButton.Width = 110;
-            _telegramButton.FlatStyle = FlatStyle.Flat;
-            _telegramButton.FlatAppearance.BorderColor = Color.White;
-            _telegramButton.ForeColor = Color.White;
-            _telegramButton.Font = new Font("Segoe UI Semibold", 9.5f);
-            _telegramButton.Cursor = Cursors.Hand;
-            _telegramButton.Click += delegate { ShowTelegramSettings(); };
-            var gap = new Panel { Dock = DockStyle.Right, Width = 8 };
-
-            _homeKitButton.Text = "HomeKit...";
-            _homeKitButton.Dock = DockStyle.Right;
-            _homeKitButton.Width = 100;
-            _homeKitButton.FlatStyle = FlatStyle.Flat;
-            _homeKitButton.FlatAppearance.BorderColor = Color.White;
-            _homeKitButton.ForeColor = Color.White;
-            _homeKitButton.Font = new Font("Segoe UI Semibold", 9.5f);
-            _homeKitButton.Cursor = Cursors.Hand;
-            _homeKitButton.Click += delegate { ShowHomeKitSettings(); };
-            var gap2 = new Panel { Dock = DockStyle.Right, Width = 8 };
+            });
+            _muteButton.Visible = false;
+            HeaderButton(_telegramButton, "Telegram...", 110, delegate { ShowTelegramSettings(); });
+            HeaderButton(_homeKitButton, "HomeKit...", 100, delegate { ShowHomeKitSettings(); });
+            HeaderButton(_nutButton, "Home Assistant...", 140, delegate { ShowNutSettings(); });
 
             _header.Controls.Add(_identity);
             _header.Controls.Add(_status);
             _header.Controls.Add(_muteButton);
-            _header.Controls.Add(gap);
+            _header.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 8 });
             _header.Controls.Add(_telegramButton);
-            _header.Controls.Add(gap2);
+            _header.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 8 });
             _header.Controls.Add(_homeKitButton);
+            _header.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 8 });
+            _header.Controls.Add(_nutButton);
 
             var grid = new TableLayoutPanel();
             grid.Dock = DockStyle.Top;
@@ -376,11 +378,11 @@ namespace UpsMonitor
             tabAll.Controls.Add(_allValues);
 
             var tabVolt = new TabPage("Input voltage");
-            _voltPanel = new VoltagePanel(_voltLog, AddEvent);
+            _voltPanel = new VoltagePanel(_voltLog, _backend.AddEvent);
             tabVolt.Controls.Add(_voltPanel);
 
             var tabControls = new TabPage("Controls");
-            _controls = new ControlsPanel(RequestWrite);
+            _controls = new ControlsPanel(_backend.Write);
             tabControls.Controls.Add(_controls);
 
             tabs.TabPages.Add(tabEvents);
@@ -402,6 +404,7 @@ namespace UpsMonitor
         {
             var menu = new ContextMenuStrip();
             menu.Items.Add("Open", null, delegate { ShowWindow(); });
+            if (_backend.IsService) _autoStart.Text = "Show tray icon at sign-in";
             _autoStart.Checked = IsAutoStart();
             _autoStart.Click += delegate { SetAutoStart(!_autoStart.Checked); _autoStart.Checked = IsAutoStart(); };
             menu.Items.Add(_autoStart);
@@ -415,12 +418,14 @@ namespace UpsMonitor
             menu.Items.Add(_beeperMenu);
             menu.Items.Add("Telegram alerts...", null, delegate { ShowWindow(); ShowTelegramSettings(); });
             menu.Items.Add("Apple Home (HomeKit)...", null, delegate { ShowWindow(); ShowHomeKitSettings(); });
+            menu.Items.Add("Home Assistant (NUT server)...", null, delegate { ShowWindow(); ShowNutSettings(); });
             menu.Items.Add("Open event log", null, delegate
             {
-                if (File.Exists(_logPath)) System.Diagnostics.Process.Start(_logPath);
+                if (File.Exists(_backend.LogPath)) System.Diagnostics.Process.Start(_backend.LogPath);
             });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Exit", null, delegate { _exiting = true; Close(); });
+            menu.Items.Add(_backend.IsService ? "Close tray icon (the service keeps monitoring)" : "Exit", null,
+                delegate { _exiting = true; Close(); });
 
             _tray.ContextMenuStrip = menu;
             _tray.Text = "UPS Monitor";
@@ -451,10 +456,7 @@ namespace UpsMonitor
             base.OnHandleCreated(e);
             if (_poller == null)
             {
-                AddEvent("Monitor started");
-                if (_homeKit.Enabled) _homeKit.Start();
-                _poller = new Thread(PollLoop);
-                _poller.IsBackground = true;
+                _poller = new Thread(PollLoop) { IsBackground = true, Name = "dashboard refresh" };
                 _poller.Start();
             }
         }
@@ -469,132 +471,100 @@ namespace UpsMonitor
                 return;
             }
             _stop = true;
-            _telegram.Dispose();
-            _homeKit.Dispose();
-            _voltLog.Flush();
-            _history.Dispose();
+            if (_poller != null) _poller.Join(3000);
+            _backend.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
+            AppIcon.Free(_trayIconHandle);
             base.OnFormClosing(e);
         }
 
-        // ------------------------------------------------------------ polling
+        // ------------------------------------------------------------ refresh
 
         private void PollLoop()
         {
-            UpsDevice dev = null;
+            bool first = true;
             while (!_stop)
             {
-                UpsSnapshot snap;
+                PollResult r;
+                try { r = _backend.Poll(_seq); }
+                catch (Exception) { r = null; }
+                if (r != null && r.Seq < _seq)
+                {
+                    // The service restarted (its event numbers start again): reload the whole list.
+                    first = true;
+                    try { r = _backend.Poll(0); }
+                    catch (Exception) { r = null; }
+                }
+                if (r != null) _seq = r.Seq;
                 try
                 {
-                    if (dev == null) dev = UpsDevice.OpenFirst();
-                    if (dev == null)
-                    {
-                        snap = new UpsSnapshot();
-                    }
-                    else
-                    {
-                        ProcessWrites(dev);
-                        Dictionary<string, UpsReading> values = dev.ReadAll();
-                        UpsReading probe;
-                        bool alive = values.TryGetValue("UPS.PowerSummary.RemainingCapacity", out probe) && probe.Ok;
-                        if (alive)
-                        {
-                            snap = UpsSnapshot.From(dev, values);
-                        }
-                        else
-                        {
-                            dev.Dispose();
-                            dev = null;
-                            snap = new UpsSnapshot();
-                        }
-                    }
-                }
-                catch (Exception)
-                {
-                    if (dev != null) { dev.Dispose(); dev = null; }
-                    snap = new UpsSnapshot();
-                }
-
-                try
-                {
-                    if (IsHandleCreated && !IsDisposed)
-                        BeginInvoke(new Action<UpsSnapshot>(Apply), snap);
+                    // BeginInvoke, not Invoke: OnFormClosing waits for this thread.
+                    if (!_stop && IsHandleCreated && !IsDisposed) BeginInvoke(new Action<PollResult, bool>(OnPoll), r, first);
                 }
                 catch (InvalidOperationException) { }
-
-                for (int i = 0; i < PollMs / 100 && !_stop; i++) Thread.Sleep(100);
+                if (r != null) first = false;
+                for (int i = 0; i < RefreshMs / 100 && !_stop; i++) Thread.Sleep(100);
             }
-            if (dev != null) dev.Dispose();
+        }
+
+        private void OnPoll(PollResult r, bool first)
+        {
+            if (_stop) return;
+            if (r == null)
+            {
+                if (!_serviceDown) ShowServiceDown();
+                return;
+            }
+            if (_serviceDown) { _serviceDown = false; _lastShown = DateTime.MinValue; }
+            _lastPoll = r;
+            if (first) _events.Items.Clear();
+            if (r.Events.Count > 0)
+            {
+                _events.BeginUpdate();
+                foreach (UpsEvent e in r.Events)
+                {
+                    _events.Items.Insert(0, e.Line);
+                    if (!first && e.NotifyTitle != null) _tray.ShowBalloonTip(8000, e.NotifyTitle, e.NotifyText, e.Icon);
+                }
+                while (_events.Items.Count > 500) _events.Items.RemoveAt(_events.Items.Count - 1);
+                _events.EndUpdate();
+            }
+            if (r.Snapshot != null && r.Snapshot.Time != _lastShown)
+            {
+                _lastShown = r.Snapshot.Time;
+                Apply(r.Snapshot);
+            }
+        }
+
+        private void ShowServiceDown()
+        {
+            _serviceDown = true;
+            _last = null;
+            _header.BackColor = Color.FromArgb(120, 120, 120);
+            _status.Text = "UPS Monitor service is not running";
+            _identity.Text = "Start \"Eaton UPS Monitor\" in Windows Services, or run Setup.exe again. Retrying...";
+            _muteButton.Visible = false;
+            _beeperMenu.Enabled = false;
+            _tray.Text = "UPS Monitor: service not running";
+            UpdateTrayIcon(Color.FromArgb(120, 120, 120), 0);
         }
 
         private void SetBeeper(int mode)
         {
-            RequestWrite(BeeperPath, mode, "Beeper set to " + BeeperName(mode) + " (requested)");
-        }
-
-        private void RequestWrite(string path, long value, string description)
-        {
-            lock (_writes) _writes.Enqueue(new KeyValuePair<string, long>(path, value));
-            AddEvent(description);
-        }
-
-        private void ProcessWrites(UpsDevice dev)
-        {
-            while (true)
-            {
-                KeyValuePair<string, long> w;
-                lock (_writes)
-                {
-                    if (_writes.Count == 0) return;
-                    w = _writes.Dequeue();
-                }
-                string result;
-                try
-                {
-                    dev.WriteRaw(w.Key, w.Value);
-                    result = null;
-                }
-                catch (Exception ex)
-                {
-                    result = ex.Message;
-                }
-                if (result != null)
-                {
-                    string msg = "Could not write " + w.Key + ": " + result;
-                    try { BeginInvoke(new Action<string>(AddEvent), msg); }
-                    catch (InvalidOperationException) { }
-                }
-            }
-        }
-
-        private static string BeeperName(int mode)
-        {
-            switch (mode)
-            {
-                case 1: return "disabled";
-                case 2: return "enabled";
-                case 3: return "muted";
-                default: return "unknown";
-            }
+            _backend.Write(BeeperPath, mode, "Beeper set to " + Fmt.Beeper(mode) + " (requested)");
         }
 
         // ------------------------------------------------------------ display
 
         private void Apply(UpsSnapshot s)
         {
-            // A single failed read of the beeper report shouldn't flicker the control.
-            if (s.Connected && s.Beeper <= 0 && _last != null && _last.Connected) s.Beeper = _last.Beeper;
-
-            DetectEvents(_last, s);
             _last = s;
-
             _header.BackColor = s.StatusColor;
             _status.Text = s.StatusText;
             _identity.Text = s.Connected
                 ? string.Format("{0} {1}   ·   S/N {2}   ·   beeper {3}   ·   updated {4:HH:mm:ss}",
-                    s.Manufacturer, s.Model, s.Serial, BeeperName(s.Beeper), DateTime.Now)
+                    s.Manufacturer, s.Model, s.Serial, Fmt.Beeper(s.Beeper), s.Time)
                 : "Waiting for an Eaton UPS on USB...";
 
             _beeperMenu.Enabled = s.Connected && s.Beeper > 0;
@@ -606,26 +576,31 @@ namespace UpsMonitor
 
             Color barColor = s.Charge < 30 ? Color.FromArgb(200, 40, 40)
                            : s.Charge < 60 ? Color.FromArgb(220, 130, 0) : Color.FromArgb(30, 150, 70);
-            _tBattery.Set(Fmt(s.Charge, "0", "%"), s.Charging ? "Charging" : (s.Discharging ? "Discharging" : (s.Connected ? "Idle / full" : "")));
+            _tBattery.Set(Fmt.Num(s.Charge, "0", "%"), s.Charging ? "Charging" : (s.Discharging ? "Discharging" : (s.Connected ? "Idle / full" : "")));
             _tBattery.SetBar(s.Charge, barColor);
 
-            _tRuntime.Set(FormatRuntime(s.RuntimeSec), s.Connected ? "Estimated at current load" : "");
+            _tRuntime.Set(Fmt.Runtime(s.RuntimeSec), s.Connected ? "Estimated at current load" : "");
 
             Color loadColor = s.Load > 80 ? Color.FromArgb(200, 40, 40)
                             : s.Load > 60 ? Color.FromArgb(220, 130, 0) : Color.FromArgb(40, 110, 200);
-            _tLoad.Set(Fmt(s.Load, "0", "%"), Fmt(s.OutW, "0", " W") + "   " + Fmt(s.OutVA, "0", " VA"));
+            _tLoad.Set(Fmt.Num(s.Load, "0", "%"), Fmt.Num(s.OutW, "0", " W") + "   " + Fmt.Num(s.OutVA, "0", " VA"));
             _tLoad.SetBar(s.Load, loadColor);
 
-            _tInput.Set(Fmt(s.InV, "0", " V"), Fmt(s.InHz, "0.0", " Hz") + (s.InputOutOfRange ? "   OUT OF RANGE" : ""));
-            _tOutput.Set(Fmt(s.OutV, "0", " V"), Fmt(s.OutHz, "0.0", " Hz") + "   " + Fmt(s.OutA, "0.0", " A"));
-            _tMisc.Set(Fmt(s.BattV, "0.0", " V"), Fmt(s.TempC, "0.0", " °C") + (s.OverTemperature ? "   OVER TEMP" : ""));
+            _tInput.Set(Fmt.Num(s.InV, "0", " V"), Fmt.Num(s.InHz, "0.0", " Hz") + (s.InputOutOfRange ? "   OUT OF RANGE" : ""));
+            _tOutput.Set(Fmt.Num(s.OutV, "0", " V"), Fmt.Num(s.OutHz, "0.0", " Hz") + "   " + Fmt.Num(s.OutA, "0.0", " A"));
+            _tMisc.Set(Fmt.Num(s.BattV, "0.0", " V"), Fmt.Num(s.TempC, "0.0", " °C") + (s.OverTemperature ? "   OVER TEMP" : ""));
 
             _voltLog.Add(s);
             _voltPanel.UpdateFrom(s);
             _controls.UpdateFrom(s);
-            _homeKit.Update(s);
             UpdateAllValues(s);
-            UpdateTray(s);
+
+            string tip = s.Connected
+                ? string.Format("UPS: {0}\n{1} battery, {2}, load {3}", s.StatusText, Fmt.Num(s.Charge, "0", "%"),
+                    Fmt.Runtime(s.RuntimeSec), Fmt.Num(s.Load, "0", "%"))
+                : "UPS not connected";
+            _tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;   // NotifyIcon limit
+            UpdateTrayIcon(s.StatusColor, double.IsNaN(s.Charge) ? 0 : (int)Math.Round(s.Charge));
         }
 
         private void UpdateAllValues(UpsSnapshot s)
@@ -656,198 +631,77 @@ namespace UpsMonitor
             _allValues.EndUpdate();
         }
 
-        private void UpdateTray(UpsSnapshot s)
+        private void UpdateTrayIcon(Color color, int level)
         {
-            string tip = s.Connected
-                ? string.Format("UPS: {0}\n{1} battery, {2}, load {3}", s.StatusText, Fmt(s.Charge, "0", "%"),
-                    FormatRuntime(s.RuntimeSec), Fmt(s.Load, "0", "%"))
-                : "UPS not connected";
-            _tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;   // NotifyIcon limit
-
-            int level = double.IsNaN(s.Charge) ? 0 : (int)Math.Round(s.Charge);
-            string key = s.StatusColor.ToArgb() + "/" + level;
+            string key = color.ToArgb() + "/" + level;
             if (key == _trayIconKey) return;
             _trayIconKey = key;
-
-            IntPtr newHandle;
-            Icon icon = MakeIcon(s.StatusColor, level, out newHandle);
+            IntPtr handle;
+            Icon icon = AppIcon.Tray(color, level, SystemInformation.SmallIconSize.Width, out handle);
             _tray.Icon = icon;
-            Icon = icon;
-            if (_trayIconHandle != IntPtr.Zero) DestroyIcon(_trayIconHandle);
-            _trayIconHandle = newHandle;
+            AppIcon.Free(_trayIconHandle);
+            _trayIconHandle = handle;
         }
 
-        /// <summary>Draws a small battery glyph filled to the charge level in the status color.</summary>
-        private static Icon MakeIcon(Color color, int level, out IntPtr handle)
-        {
-            using (var bmp = new Bitmap(32, 32))
-            using (Graphics g = Graphics.FromImage(bmp))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-                using (var outline = new Pen(Color.FromArgb(40, 40, 40), 2.5f))
-                using (var fill = new SolidBrush(color))
-                using (var cap = new SolidBrush(Color.FromArgb(40, 40, 40)))
-                {
-                    var body = new Rectangle(6, 5, 20, 25);
-                    g.FillRectangle(cap, 12, 1, 8, 4);
-                    int inner = (int)(21 * Math.Max(0, Math.Min(100, level)) / 100.0);
-                    if (level > 0 && inner < 3) inner = 3;
-                    g.FillRectangle(fill, 8, 7 + (21 - inner), 16, inner);
-                    g.DrawRectangle(outline, body);
-                }
-                handle = bmp.GetHicon();
-                return Icon.FromHandle(handle);
-            }
-        }
-
-        // ------------------------------------------------------------ events
-
-        private void DetectEvents(UpsSnapshot prev, UpsSnapshot cur)
-        {
-            if (prev == null)
-            {
-                if (cur.Connected)
-                {
-                    AddEvent(string.Format("Connected to {0} {1} (S/N {2})", cur.Manufacturer, cur.Model, cur.Serial));
-                    if (!cur.AcPresent)
-                    {
-                        _outageStart = DateTime.Now;
-                        Notify(AlertKind.PowerFailure, "On battery", string.Format("The UPS is running on battery: {0}, about {1} left.",
-                            Fmt(cur.Charge, "0", "%"), FormatRuntime(cur.RuntimeSec)), ToolTipIcon.Warning);
-                    }
-                }
-                else AddEvent("No UPS found - waiting");
-                return;
-            }
-
-            if (prev.Connected != cur.Connected)
-            {
-                if (cur.Connected) { AddEvent("UPS connected"); return; }
-                Notify(AlertKind.Other, "UPS disconnected", "Lost USB communication with the UPS.", ToolTipIcon.Warning);
-                return;
-            }
-            if (!cur.Connected) return;
-
-            if (prev.AcPresent && !cur.AcPresent)
-            {
-                _outageStart = DateTime.Now;
-                Notify(AlertKind.PowerFailure, "Power failure", string.Format("Running on battery: {0}, about {1} left. Input {2}.",
-                    Fmt(cur.Charge, "0", "%"), FormatRuntime(cur.RuntimeSec), Fmt(cur.InV, "0", " V")), ToolTipIcon.Warning);
-            }
-            if (!prev.AcPresent && cur.AcPresent)
-            {
-                string lasted = _outageStart == DateTime.MinValue ? "" : " after " + FormatDuration(DateTime.Now - _outageStart);
-                _outageStart = DateTime.MinValue;
-                Notify(AlertKind.PowerRestored, "Power restored", string.Format("Mains power is back{0}. Battery {1}.",
-                    lasted, Fmt(cur.Charge, "0", "%")), ToolTipIcon.Info);
-            }
-
-            bool prevLow = prev.LowBattery || prev.ShutdownImminent, curLow = cur.LowBattery || cur.ShutdownImminent;
-            if (!prevLow && curLow)
-                Notify(AlertKind.LowBattery, "Battery LOW", string.Format("The UPS battery is almost empty: {0}, about {1} left.",
-                    Fmt(cur.Charge, "0", "%"), FormatRuntime(cur.RuntimeSec)), ToolTipIcon.Error);
-
-            if (!prev.Overload && cur.Overload) Notify(AlertKind.Other, "Overload", "UPS output is overloaded.", ToolTipIcon.Error);
-            if (prev.Overload && !cur.Overload) AddEvent("Overload cleared");
-            if (!prev.NeedReplacement && cur.NeedReplacement)
-                Notify(AlertKind.Other, "Replace battery", "The UPS reports its battery needs replacement.", ToolTipIcon.Warning);
-            if (!prev.InternalFailure && cur.InternalFailure)
-                Notify(AlertKind.Other, "UPS fault", "The UPS reports an internal failure.", ToolTipIcon.Error);
-            if (!prev.OverTemperature && cur.OverTemperature)
-                Notify(AlertKind.Other, "Over temperature", "The UPS reports over-temperature.", ToolTipIcon.Warning);
-            if (prev.Beeper != cur.Beeper && prev.Beeper > 0 && cur.Beeper > 0)
-                AddEvent("UPS beeper is now " + BeeperName(cur.Beeper));
-            int prevTest = (int)UpsSnapshot.NumOr(prev.All, "UPS.BatterySystem.Battery.Test", -1);
-            int curTest = (int)UpsSnapshot.NumOr(cur.All, "UPS.BatterySystem.Battery.Test", -1);
-            if (prevTest != curTest && curTest > 0 && prevTest > 0)
-            {
-                if (curTest == 2 || curTest == 3)
-                    Notify(AlertKind.Other, "Battery test: " + ControlsPanel.TestResultName(curTest), "The UPS battery self-test did not pass.", ToolTipIcon.Warning);
-                else
-                    AddEvent("Battery test: " + ControlsPanel.TestResultName(curTest));
-            }
-            if (!prev.InputOutOfRange && cur.InputOutOfRange)
-                AddEvent("Input voltage out of range: " + Fmt(cur.InV, "0", " V"));
-        }
-
-        private void Notify(AlertKind kind, string title, string text, ToolTipIcon icon)
-        {
-            AddEvent(title + " - " + text);
-            _tray.ShowBalloonTip(8000, title, text, icon);
-            string emoji = kind == AlertKind.PowerFailure ? "⚡" : kind == AlertKind.PowerRestored ? "✅"
-                         : icon == ToolTipIcon.Error ? "🔴" : "⚠️";
-            _telegram.Alert(kind, string.Format("{0} {1} - {2}\n{3}\n{4:yyyy-MM-dd HH:mm:ss}",
-                emoji, title, Environment.MachineName, text, DateTime.Now));
-        }
-
-        /// <summary>Event-log lines from background threads (the Telegram sender).</summary>
-        private void LogFromWorker(string text)
-        {
-            try { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action<string>(AddEvent), text); }
-            catch (InvalidOperationException) { }
-        }
+        // ------------------------------------------------------------ settings dialogs
 
         private void ShowTelegramSettings()
         {
-            using (var dlg = new TelegramSettingsForm(_telegram.Settings))
+            using (var dlg = new TelegramSettingsForm(TelegramSettings.Load(_backend.History)))
             {
                 if (dlg.ShowDialog(this) != DialogResult.OK || dlg.Result == null) return;
-                dlg.Result.Save(_history);
-                _telegram.Settings = dlg.Result;
-                AddEvent(dlg.Result.Enabled ? "Telegram alerts enabled" : "Telegram alerts disabled");
+                dlg.Result.Save(_backend.History);
+                _backend.SettingsChanged("telegram");
+                _backend.AddEvent(dlg.Result.Enabled ? "Telegram alerts enabled" : "Telegram alerts disabled");
             }
         }
 
         private void ShowHomeKitSettings()
         {
-            using (var dlg = new HomeKit.HomeKitForm(_homeKit)) dlg.ShowDialog(this);
+            using (var dlg = new HomeKit.HomeKitForm(_backend.HomeKit)) dlg.ShowDialog(this);
         }
 
-        private static string FormatDuration(TimeSpan t)
+        private void ShowNutSettings()
         {
-            if (t.TotalHours >= 1) return string.Format("{0}h {1:00}m", (int)t.TotalHours, t.Minutes);
-            if (t.TotalMinutes >= 1) return string.Format("{0}m {1:00}s", t.Minutes, t.Seconds);
-            return string.Format("{0}s", Math.Max(1, (int)t.TotalSeconds));
+            PollResult p = _lastPoll;
+            using (var dlg = new NutForm(NutSettings.Load(_backend.History),
+                delegate { PollResult q = _lastPoll; return q != null ? q.NutClients : 0; }, p != null && p.NutRunning))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK || dlg.Result == null) return;
+                dlg.Result.Save(_backend.History);
+                _backend.SettingsChanged("nut");
+            }
         }
 
-        private void AddEvent(string text)
-        {
-            string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + text;
-            _events.Items.Insert(0, line);
-            if (_events.Items.Count > 500) _events.Items.RemoveAt(_events.Items.Count - 1);
-            try { File.AppendAllText(_logPath, line + Environment.NewLine); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
-
-        // ------------------------------------------------------------ helpers
-
-        private static string Fmt(double v, string format, string unit)
-        {
-            return double.IsNaN(v) ? "-" : v.ToString(format, CultureInfo.CurrentCulture) + unit;
-        }
-
-        private static string FormatRuntime(double seconds)
-        {
-            if (double.IsNaN(seconds) || seconds < 0) return "-";
-            var t = TimeSpan.FromSeconds(seconds);
-            return t.TotalHours >= 1
-                ? string.Format("{0}h {1:00}m", (int)t.TotalHours, t.Minutes)
-                : string.Format("{0}m {1:00}s", t.Minutes, t.Seconds);
-        }
+        // ------------------------------------------------------------ start with Windows (per user)
 
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunName = "UpsMonitor";
 
+        private static bool MachineAutoStart
+        {
+            get
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(RunKey))
+                    return k != null && k.GetValue(RunName) != null;
+            }
+        }
+
         private static bool IsAutoStart()
         {
+            if (MachineAutoStart) return true;
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey))
                 return k != null && k.GetValue(RunName) != null;
         }
 
         private static void SetAutoStart(bool on)
         {
+            if (!on && MachineAutoStart)
+            {
+                MessageBox.Show("Setup set the tray icon to start for everyone who signs in.\nTo change that, run Setup.exe again and untick \"Show the tray icon when anyone signs in\".",
+                    "UPS Monitor", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
             {
                 if (on) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\" --tray");

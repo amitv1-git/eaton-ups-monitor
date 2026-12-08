@@ -38,6 +38,7 @@ namespace UpsMonitor
             FilePath = path;
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             _db = new SqliteDb(path);
+            _db.Execute("PRAGMA busy_timeout=5000");   // the service and the tray app share the file
             _db.Execute("PRAGMA journal_mode=WAL");
             _db.Execute("CREATE TABLE IF NOT EXISTS voltage (" +
                         " ts INTEGER PRIMARY KEY," +      // unix seconds (UTC), start of minute
@@ -196,6 +197,9 @@ namespace UpsMonitor
 
         public HistoryStore Store { get { return _store; } }
 
+        /// <summary>Only tracks the minute in progress; another process stores the rows.</summary>
+        public bool ReadOnly { get; set; }
+
         /// <summary>The minute in progress (not yet stored), or null.</summary>
         public VoltageRow Current { get { return _count == 0 ? null : MakeRow(); } }
 
@@ -225,8 +229,11 @@ namespace UpsMonitor
             if (_count == 0) return;
             VoltageRow row = MakeRow();
             _count = 0;
-            try { _store.Insert(row); }
-            catch (InvalidOperationException) { return; }
+            if (!ReadOnly)
+            {
+                try { _store.Insert(row); }
+                catch (InvalidOperationException) { return; }
+            }
             if (MinuteStored != null) MinuteStored(this, EventArgs.Empty);
         }
 
@@ -493,9 +500,6 @@ namespace UpsMonitor
                 _chart.HighTransfer = UpsSnapshot.NumOr(s.All, "UPS.PowerConverter.Output.HighVoltageTransfer", double.NaN);
                 _chart.Nominal = UpsSnapshot.NumOr(s.All, "UPS.Flow[1].ConfigVoltage", 230);
             }
-
-            // Automatic cleanup: at start and then hourly.
-            if ((DateTime.Now - _lastCleanup).TotalHours >= 1) RunCleanup(false);
 
             // The short windows also show the minute in progress; refresh them every poll.
             if (WindowHours[_window.SelectedIndex] > 0 && WindowHours[_window.SelectedIndex] <= 6)

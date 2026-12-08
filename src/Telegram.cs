@@ -67,25 +67,9 @@ namespace UpsMonitor
 
         public TelegramSettings Clone() { return (TelegramSettings)MemberwiseClone(); }
 
-        private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("UpsMonitor.Telegram");
+        private static string Protect(string plain) { return Secrets.ProtectText(plain, "UpsMonitor.Telegram"); }
 
-        private static string Protect(string plain)
-        {
-            if (string.IsNullOrEmpty(plain)) return "";
-            byte[] enc = ProtectedData.Protect(Encoding.UTF8.GetBytes(plain), Entropy, DataProtectionScope.CurrentUser);
-            return Convert.ToBase64String(enc);
-        }
-
-        private static string Unprotect(string stored)
-        {
-            if (string.IsNullOrEmpty(stored)) return "";
-            try
-            {
-                byte[] dec = ProtectedData.Unprotect(Convert.FromBase64String(stored), Entropy, DataProtectionScope.CurrentUser);
-                return Encoding.UTF8.GetString(dec);
-            }
-            catch (Exception) { return ""; }   // different Windows user, or corrupted value
-        }
+        private static string Unprotect(string stored) { return Secrets.UnprotectText(stored, "UpsMonitor.Telegram"); }
     }
 
     /// <summary>Minimal Telegram Bot API client (sendMessage, getMe, getUpdates).</summary>

@@ -65,6 +65,12 @@ namespace UpsMonitor
         private volatile UpsSnapshot _last;
         private DateTime _outageStart = DateTime.MinValue;
         private DateTime _lastCleanup = DateTime.MinValue;
+        // USB reads of this UPS fail now and then for a single poll. Without these, one bad read
+        // showed up as "Power failure" / "UPS disconnected" followed by recovery 2 s later.
+        private const int AcConfirmPolls = 2;          // mains change must be seen on this many polls in a row
+        private const int LostPollsBeforeDisconnect = 3;
+        private int _acPending;
+        private int _lostPolls;
         private Thread _poller;
         private volatile bool _stop;
 
@@ -222,12 +228,23 @@ namespace UpsMonitor
                     snap = new UpsSnapshot();
                 }
 
-                try { lock (_sync) Apply(snap); }
-                catch (Exception ex) { AddEvent("Internal error: " + ex.Message); }
+                Feed(snap);
 
                 for (int i = 0; i < PollMs / 100 && !_stop; i++) Thread.Sleep(100);
             }
             if (dev != null) dev.Dispose();
+        }
+
+        private void Feed(UpsSnapshot snap)
+        {
+            // Ride out a short loss of communication: keep the last reading until
+            // several polls in a row have failed.
+            UpsSnapshot last = _last;
+            if (snap.Connected) _lostPolls = 0;
+            else if (last != null && last.Connected && ++_lostPolls < LostPollsBeforeDisconnect) return;
+
+            try { lock (_sync) Apply(snap); }
+            catch (Exception ex) { AddEvent("Internal error: " + ex.Message); }
         }
 
         private void ProcessWrites(UpsDevice dev)
@@ -250,6 +267,21 @@ namespace UpsMonitor
             UpsSnapshot prev = _last;
             // A single failed read of the beeper report shouldn't flicker the control.
             if (s.Connected && s.Beeper <= 0 && prev != null && prev.Connected) s.Beeper = prev.Beeper;
+            if (s.Connected && prev != null && prev.Connected)
+            {
+                // An unreadable status report is "unknown", not "everything off".
+                if (!s.StatusOk) s.KeepStatusFrom(prev);
+                if (!s.InputStatusOk) s.InputOutOfRange = prev.InputOutOfRange;
+                // Mains lost or back must hold for AcConfirmPolls polls before it counts.
+                if (s.AcPresent != prev.AcPresent && ++_acPending < AcConfirmPolls)
+                {
+                    s.AcPresent = prev.AcPresent;
+                    s.Charging = prev.Charging;
+                    s.Discharging = prev.Discharging;
+                }
+                else _acPending = 0;
+            }
+            else _acPending = 0;
             s.Time = DateTime.Now;
             DetectEvents(prev, s);
             _last = s;

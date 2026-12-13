@@ -68,6 +68,9 @@ namespace UpsMonitor
         public int Beeper = -1;   // HID AudibleAlarmControl: 1 disabled, 2 enabled, 3 muted
         public bool AcPresent, Charging, Discharging, LowBattery, ShutdownImminent, Overload,
                     NeedReplacement, InternalFailure, OverTemperature, InputOutOfRange;
+        // False when the status report could not be read this poll: the flags above are then
+        // just "false" defaults, not what the UPS said.
+        public bool StatusOk, InputStatusOk;
 
         public string StatusText
         {
@@ -137,6 +140,8 @@ namespace UpsMonitor
             s.InternalFailure = Flag(v, ps + "InternalFailure");
             s.OverTemperature = Flag(v, ps + "OverTemperature");
             s.InputOutOfRange = Flag(v, "UPS.PowerConverter.Input[1].PresentStatus.VoltageOutOfRange");
+            s.StatusOk = Readable(v, ps + "ACPresent");
+            s.InputStatusOk = Readable(v, "UPS.PowerConverter.Input[1].PresentStatus.VoltageOutOfRange");
             return s;
         }
 
@@ -155,6 +160,20 @@ namespace UpsMonitor
         {
             UpsReading r;
             return v.TryGetValue(key, out r) && r.Ok && r.Raw != 0;
+        }
+
+        private static bool Readable(Dictionary<string, UpsReading> v, string key)
+        {
+            UpsReading r;
+            return v.TryGetValue(key, out r) && r.Ok;
+        }
+
+        /// <summary>Copies the PresentStatus flags (one HID report) from an earlier snapshot.</summary>
+        public void KeepStatusFrom(UpsSnapshot p)
+        {
+            AcPresent = p.AcPresent; Charging = p.Charging; Discharging = p.Discharging;
+            LowBattery = p.LowBattery; ShutdownImminent = p.ShutdownImminent; Overload = p.Overload;
+            NeedReplacement = p.NeedReplacement; InternalFailure = p.InternalFailure; OverTemperature = p.OverTemperature;
         }
     }
 
